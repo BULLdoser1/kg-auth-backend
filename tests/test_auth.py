@@ -8,25 +8,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
+from app.services import jobs as jobs_service
 
 
 TEST_DATABASE_URL = getenv("TEST_DATABASE_URL")
 
 if TEST_DATABASE_URL is None:
     pytest.skip("Set TEST_DATABASE_URL to run database auth tests", allow_module_level=True)
-
-engine = create_async_engine(
-    TEST_DATABASE_URL,
-)
-TestingSessionLocal = async_sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
-
-
-async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
-    async with TestingSessionLocal() as db:
-        yield db
-
-
-app.dependency_overrides[get_db] = override_get_db
 
 
 @pytest.fixture
@@ -36,10 +24,21 @@ def anyio_backend() -> str:
 
 @pytest.fixture(autouse=True)
 async def reset_db() -> AsyncGenerator[None, None]:
+    engine = create_async_engine(TEST_DATABASE_URL)
+    testing_session_local = async_sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+    async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
+        async with testing_session_local() as db:
+            yield db
+
+    app.dependency_overrides[get_db] = override_get_db
+
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.drop_all)
         await connection.run_sync(Base.metadata.create_all)
     yield
+    await engine.dispose()
+    app.dependency_overrides.pop(get_db, None)
 
 
 @pytest.mark.anyio
@@ -91,3 +90,96 @@ async def test_register_login_me_refresh_logout_flow() -> None:
             json={"refresh_token": refreshed_tokens["refresh_token"]},
         )
         assert refresh_after_logout_response.status_code == 401
+
+
+@pytest.mark.anyio
+async def test_local_users_endpoint_requires_auth_and_lists_users() -> None:
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        unauthorized_response = await client.get("/api/v1/users")
+        assert unauthorized_response.status_code == 401
+
+        await client.post(
+            "/api/v1/auth/register",
+            json={"email": "first@example.com", "password": "strong-password", "full_name": "First User"},
+        )
+        await client.post(
+            "/api/v1/auth/register",
+            json={"email": "second@example.com", "password": "strong-password", "full_name": "Second User"},
+        )
+        login_response = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "first@example.com", "password": "strong-password"},
+        )
+        access_token = login_response.json()["access_token"]
+
+        users_response = await client.get(
+            "/api/v1/users",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+
+        assert users_response.status_code == 200
+        assert {user["email"] for user in users_response.json()} == {
+            "first@example.com",
+            "second@example.com",
+        }
+
+
+@pytest.mark.anyio
+async def test_processing_jobs_flow(monkeypatch: pytest.MonkeyPatch) -> None:
+    published_events: list[tuple[str, dict[str, object]]] = []
+
+    async def fake_publish_event(channel: str, payload: dict[str, object]) -> int:
+        published_events.append((channel, payload))
+        return 0
+
+    monkeypatch.setattr(jobs_service, "publish_event", fake_publish_event)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        await client.post(
+            "/api/v1/auth/register",
+            json={"email": "jobs@example.com", "password": "strong-password", "full_name": "Jobs User"},
+        )
+        login_response = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "jobs@example.com", "password": "strong-password"},
+        )
+        access_token = login_response.json()["access_token"]
+        headers = {"Authorization": f"Bearer {access_token}"}
+
+        create_response = await client.post(
+            "/api/v1/jobs",
+            json={"stage": "queued", "message": "Waiting"},
+            headers=headers,
+        )
+        assert create_response.status_code == 201
+        job = create_response.json()
+        assert job["status"] == "queued"
+        assert job["progress"] == 0
+
+        list_response = await client.get("/api/v1/jobs", headers=headers)
+        assert list_response.status_code == 200
+        assert len(list_response.json()) == 1
+
+        update_response = await client.patch(
+            f"/api/v1/jobs/{job['id']}",
+            json={
+                "status": "running",
+                "progress": 50,
+                "stage": "entity_extraction",
+                "message": "Extracting materials and properties",
+                "error": None,
+            },
+            headers=headers,
+        )
+        assert update_response.status_code == 200
+        updated_job = update_response.json()
+        assert updated_job["status"] == "running"
+        assert updated_job["progress"] == 50
+
+        get_response = await client.get(f"/api/v1/jobs/{job['id']}", headers=headers)
+        assert get_response.status_code == 200
+        assert get_response.json()["stage"] == "entity_extraction"
+
+    assert [event[0] for event in published_events] == [f"job:{job['id']}", f"job:{job['id']}"]

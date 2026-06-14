@@ -1,7 +1,8 @@
-.PHONY: setup dev db migrate test test-db
+.PHONY: setup dev db migrate docker-dev docker-migrate test test-db
 
 setup:
 	cp -n .env.example .env || true
+	cp -n .env.docker.example .env.docker || true
 	docker compose up -d
 	python3 -m venv .venv
 	. .venv/bin/activate && pip install -e ".[dev]"
@@ -15,6 +16,14 @@ db:
 
 migrate:
 	. .venv/bin/activate && alembic upgrade head
+
+docker-dev:
+	cp -n .env.docker.example .env.docker || true
+	docker compose up --build
+
+docker-migrate:
+	cp -n .env.docker.example .env.docker || true
+	docker compose run --rm back alembic upgrade head
 
 test-db:
 	docker compose up -d postgres
