@@ -91,3 +91,6 @@ WebSocket endpoint:
 ```text
 ws://127.0.0.1:8000/api/v1/ws/jobs/{job_id}?token=<access_token>
 ```
+
+On connect, the WebSocket first sends the current job state as a `snapshot` event.
+Further job updates are delivered from Redis Pub/Sub.

@@ -1,6 +1,15 @@
 from datetime import datetime
+from enum import StrEnum
 
 from pydantic import BaseModel, Field
+
+
+class JobStatus(StrEnum):
+    queued = "queued"
+    running = "running"
+    completed = "completed"
+    failed = "failed"
+    cancelled = "cancelled"
 
 
 class ProcessingJobCreate(BaseModel):
@@ -9,7 +18,7 @@ class ProcessingJobCreate(BaseModel):
 
 
 class ProcessingJobUpdate(BaseModel):
-    status: str = Field(max_length=32, examples=["running"])
+    status: JobStatus = Field(examples=[JobStatus.running])
     progress: int = Field(ge=0, le=100, examples=[50])
     stage: str = Field(max_length=128, examples=["entity_extraction"])
     message: str | None = Field(default=None, examples=["Extracting materials and properties"])
@@ -19,7 +28,7 @@ class ProcessingJobUpdate(BaseModel):
 class ProcessingJobRead(BaseModel):
     id: str
     owner_id: str
-    status: str
+    status: JobStatus
     progress: int
     stage: str
     message: str | None

@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from redis.exceptions import RedisError
@@ -9,6 +10,7 @@ from app.db.session import SessionLocal
 from app.db.redis import redis_client
 from app.models.user import User
 from app.services.auth import get_user_by_id
+from app.services.jobs import get_processing_job, job_event_payload
 
 router = APIRouter(prefix="/ws", tags=["websocket"])
 
@@ -37,6 +39,11 @@ async def job_events_ws(websocket: WebSocket, job_id: str):
             await websocket.close(code=1008, reason="Invalid or missing token")
             return
 
+        job = await get_processing_job(db, user, job_id)
+        if job is None:
+            await websocket.close(code=1008, reason="Job not found")
+            return
+
     await websocket.accept()
 
     channel = f"job:{job_id}"
@@ -44,6 +51,7 @@ async def job_events_ws(websocket: WebSocket, job_id: str):
 
     try:
         await pubsub.subscribe(channel)
+        await websocket.send_text(json.dumps({"type": "snapshot", **job_event_payload(job)}))
 
         while True:
             message = await pubsub.get_message(timeout=1.0)

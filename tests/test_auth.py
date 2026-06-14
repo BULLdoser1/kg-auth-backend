@@ -178,8 +178,84 @@ async def test_processing_jobs_flow(monkeypatch: pytest.MonkeyPatch) -> None:
         assert updated_job["status"] == "running"
         assert updated_job["progress"] == 50
 
+        invalid_status_response = await client.patch(
+            f"/api/v1/jobs/{job['id']}",
+            json={
+                "status": "unknown",
+                "progress": 50,
+                "stage": "entity_extraction",
+                "message": "Invalid status",
+                "error": None,
+            },
+            headers=headers,
+        )
+        assert invalid_status_response.status_code == 422
+
         get_response = await client.get(f"/api/v1/jobs/{job['id']}", headers=headers)
         assert get_response.status_code == 200
         assert get_response.json()["stage"] == "entity_extraction"
 
     assert [event[0] for event in published_events] == [f"job:{job['id']}", f"job:{job['id']}"]
+    assert [event[1]["type"] for event in published_events] == ["update", "update"]
+
+
+@pytest.mark.anyio
+async def test_processing_jobs_are_scoped_to_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_publish_event(channel: str, payload: dict[str, object]) -> int:
+        return 0
+
+    monkeypatch.setattr(jobs_service, "publish_event", fake_publish_event)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        await client.post(
+            "/api/v1/auth/register",
+            json={"email": "owner@example.com", "password": "strong-password", "full_name": "Owner"},
+        )
+        await client.post(
+            "/api/v1/auth/register",
+            json={"email": "intruder@example.com", "password": "strong-password", "full_name": "Intruder"},
+        )
+
+        owner_login = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "owner@example.com", "password": "strong-password"},
+        )
+        intruder_login = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "intruder@example.com", "password": "strong-password"},
+        )
+        owner_headers = {"Authorization": f"Bearer {owner_login.json()['access_token']}"}
+        intruder_headers = {"Authorization": f"Bearer {intruder_login.json()['access_token']}"}
+
+        create_response = await client.post(
+            "/api/v1/jobs",
+            json={"stage": "queued", "message": "Owner job"},
+            headers=owner_headers,
+        )
+        assert create_response.status_code == 201
+        job_id = create_response.json()["id"]
+
+        intruder_list_response = await client.get("/api/v1/jobs", headers=intruder_headers)
+        assert intruder_list_response.status_code == 200
+        assert intruder_list_response.json() == []
+
+        intruder_get_response = await client.get(f"/api/v1/jobs/{job_id}", headers=intruder_headers)
+        assert intruder_get_response.status_code == 404
+
+        intruder_update_response = await client.patch(
+            f"/api/v1/jobs/{job_id}",
+            json={
+                "status": "running",
+                "progress": 25,
+                "stage": "pdf_parsing",
+                "message": "Trying to update another user's job",
+                "error": None,
+            },
+            headers=intruder_headers,
+        )
+        assert intruder_update_response.status_code == 404
+
+        owner_get_response = await client.get(f"/api/v1/jobs/{job_id}", headers=owner_headers)
+        assert owner_get_response.status_code == 200
+        assert owner_get_response.json()["message"] == "Owner job"
